@@ -1,110 +1,71 @@
-# Multi-symbol trend bot for the bars-replay/v1 xStocks race.
+# Leader-hold bot for the bars-replay/v1 xStocks race.
 #
-# Tracks four tokenized stocks minute by minute and holds at most one
-# position: the symbol whose fast EMA has crossed above its slow EMA
-# with the strongest 15-bar momentum. Exits on a trend break, a hard
-# stop, a faded take-profit, or near the end of the window. Paper money
-# only; every decision is a pure function of the bars seen so far, so
-# both grading runs agree byte for byte.
+# Four tokenized stocks are replayed minute by minute with paper money.
+# Chasing every wiggle loses to fees and impact, so this bot trades
+# once: four hours in, it averages each symbol's return since the open
+# sampled at bars 120, 180 and 240, buys the leader with 95% of the
+# cash, and holds it. It exits only on a 6% fall from entry or near the
+# end of the window. Every decision is a pure function of the bars seen
+# so far, so both grading runs agree byte for byte.
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-FAST = 10
-SLOW = 40
-MOM_LEN = 15
-MOM_MIN = 0.0012
-STOP = 0.965
-TAKE = 1.055
-TRAIL = 0.982
-COOLDOWN = 10
-SPEND = 0.85
-SLIP = 150
-END_FLAT = 1420
+DECIDE = 240                 # scored bar at which the leader is bought
+CHECKS = (120, 180, 240)     # bars whose returns are averaged
+SPEND = 0.95                 # share of cash committed
+STOP = 0.94                  # disaster stop: exit 6% below entry
+SLIP = 150                   # max slippage tolerance, bps
+END_FLAT = 1420              # flatten once this many scored bars passed
 
-series = {}       # symbol -> {"closes": [...], "f": ema, "s": ema}
+closes = {}
 entry_close = None
-peak_close = None
-cooldown_until = -1
-
-
-def _ema(prev, value, length):
-    if prev is None:
-        return float(value)
-    k = 2.0 / (length + 1)
-    return value * k + prev * (1.0 - k)
 
 
 def on_batch(state, batch):
-    global entry_close, peak_close, cooldown_until
+    global entry_close
     for symbol in state.symbols:
         close = state.close(symbol)
-        if close is None:
-            continue
-        st = series.setdefault(symbol, {"closes": [], "f": None, "s": None})
-        st["closes"].append(close)
-        st["f"] = _ema(st["f"], close, FAST)
-        st["s"] = _ema(st["s"], close, SLOW)
-
+        if close is not None:
+            closes.setdefault(symbol, []).append(close)
     scored = state.seq - state.warmup_bars
-    held_sym = next(iter(state.positions), None)
 
-    if held_sym is not None:
-        held = state.positions[held_sym]
-        close = state.close(held_sym)
-        st = series.get(held_sym)
-        if close is None or st is None:
+    if state.positions:
+        symbol, held = next(iter(state.positions.items()))
+        close = state.close(symbol)
+        if close is None:
             return []
         if entry_close is None:
             entry_close = close
-            peak_close = close
-        if close > peak_close:
-            peak_close = close
         if state.warming_up:
             return []
-        reason = None
-        if st["f"] < st["s"]:
-            reason = "trend"
-        elif close < entry_close * STOP:
-            reason = "stop"
-        elif peak_close > entry_close * TAKE and close < peak_close * TRAIL:
-            reason = "trail"
-        elif scored >= END_FLAT:
-            reason = "end"
-        if reason is not None:
+        if close < entry_close * STOP or scored >= END_FLAT:
             entry_close = None
-            peak_close = None
-            cooldown_until = state.seq + COOLDOWN
-            return [{"side": "sell", "symbol": held_sym, "qty": held.qty,
+            return [{"side": "sell", "symbol": symbol, "qty": held.qty,
                      "max_slippage_bps": SLIP}]
         return []
 
     entry_close = None
-    peak_close = None
-    if state.warming_up or state.seq < cooldown_until or scored >= END_FLAT:
+    if state.warming_up or scored != DECIDE:
         return []
     best = None
-    for symbol, st in series.items():
-        closes = st["closes"]
-        if len(closes) < SLOW + MOM_LEN:
+    for symbol, series in closes.items():
+        if len(series) <= CHECKS[-1]:
             continue
-        close = closes[-1]
-        momentum = close / closes[-1 - MOM_LEN] - 1.0
-        if st["f"] > st["s"] and close > st["s"] and momentum > MOM_MIN:
-            if best is None or momentum > best[1]:
-                best = (symbol, momentum)
+        avg = sum(series[c] / series[0] - 1 for c in CHECKS) / len(CHECKS)
+        if best is None or avg > best[1]:
+            best = (symbol, avg)
     if best is None:
         return []
-    symbol = best[0]
     notional = int(state.cash * SPEND)
-    room = state.weight_room(symbol)
+    room = state.weight_room(best[0])
     if room is not None:
         notional = min(notional, int(room))
     if notional <= 0:
         return []
-    return [{"side": "buy", "symbol": symbol,
+    return [{"side": "buy", "symbol": best[0],
              "notional_quote_units": notional, "max_slippage_bps": SLIP}]
 
 
